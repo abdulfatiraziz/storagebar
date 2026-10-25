@@ -1,0 +1,662 @@
+// StorageBar: menu bar app that shows free disk space and what is using it
+// (worktrees, node_modules, caches, media, Trash, swap, biggest folders).
+// Build with ./build.sh. Nothing is ever deleted without a confirmation dialog.
+import AppKit
+import Charts
+import SwiftUI
+
+// MARK: - History (free space over time)
+
+struct Sample: Codable, Identifiable {
+    var date: Date
+    var free: Int64
+    var id: Date { date }
+}
+
+let historyURL: URL = {
+    let dir = URL(fileURLWithPath: "\(home)/Library/Application Support/StorageBar")
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.appendingPathComponent("history.json")
+}()
+
+// MARK: - Store
+
+struct Category: Identifiable {
+    let id: String
+    let title: String
+    let symbol: String
+    let color: Color
+    let bytes: Int64
+    let note: String
+    var items: [Item] = []
+    var openPath: String?
+}
+
+final class Store: ObservableObject {
+    @Published var report: Report?
+    @Published var free: Int64 = 0
+    @Published var total: Int64 = 0
+    @Published var scanning = false
+    @Published var cleaning = false
+    @Published var history: [Sample] = []
+
+    var low: Bool { free < lowSpaceBytes }
+    var used: Int64 { max(0, total - free) }
+    var safeWorktrees: [Worktree] { report?.worktrees.filter { $0.safeToRemove } ?? [] }
+
+    init() {
+        if let data = try? Data(contentsOf: historyURL),
+           let saved = try? JSONDecoder().decode([Sample].self, from: data) { history = saved }
+        refreshFree()
+    }
+
+    func refreshFree() {
+        (free, total) = diskSpace()
+        // One point every 20 minutes, two weeks kept.
+        if history.last.map({ Date().timeIntervalSince($0.date) > 20 * 60 }) ?? true {
+            history.append(Sample(date: Date(), free: free))
+            history.removeAll { Date().timeIntervalSince($0.date) > 14 * 86_400 }
+            if let data = try? JSONEncoder().encode(history) { try? data.write(to: historyURL) }
+        }
+    }
+
+    /// Non-overlapping slices of used space (node_modules and media inside worktrees count as worktrees).
+    var categories: [Category] {
+        guard let r = report else { return [] }
+        let wtPaths = r.worktrees.map { $0.path + "/" }
+        let outside = { (items: [Item]) in items.filter { i in !wtPaths.contains { i.path.hasPrefix($0) } } }
+        let wtBytes = r.worktrees.reduce(0) { $0 + $1.bytes }
+        let safe = safeWorktrees
+        let dirty = r.worktrees.filter { $0.dirty > 0 }.count
+        let nm = outside(r.nodeModules)
+        let media = outside(r.media)
+        let wtItems = r.worktrees.map { w -> Item in
+            let state = ["merged": "merged", "pushed": "pushed", "local": "local only"][w.state] ?? w.state
+            return Item(name: w.name, path: w.path, bytes: w.bytes,
+                        note: w.dirty > 0 ? "\(state) · \(w.dirty) changes" : state)
+        }
+        var cats = [
+            Category(id: "wt", title: "Worktrees", symbol: "arrow.triangle.branch", color: .purple, bytes: wtBytes,
+                     note: "\(r.worktrees.count) total · \(dirty) with changes · \(fmt(safe.reduce(0) { $0 + $1.bytes })) cleanable",
+                     items: wtItems),
+            Category(id: "nm", title: "node_modules", symbol: "shippingbox.fill", color: .green, bytes: totalBytes(nm),
+                     note: "\(nm.count) outside worktrees", items: nm),
+            Category(id: "cache", title: "Caches", symbol: "archivebox.fill", color: .orange, bytes: totalBytes(r.caches),
+                     note: "Apps rebuild these when cleared", items: r.caches),
+            Category(id: "media", title: "Media", symbol: "film.stack.fill", color: .pink, bytes: totalBytes(media),
+                     note: "Video & audio over 10 MB · \(media.count) folders", items: media),
+            Category(id: "swap", title: "Swap", symbol: "memorychip.fill", color: .yellow, bytes: r.swap,
+                     note: "Memory spill-over · a restart clears it"),
+        ]
+        if r.trash >= 0 {
+            cats.append(Category(id: "trash", title: "Trash", symbol: "trash.fill", color: Color(white: 0.55), bytes: r.trash,
+                                 note: "Empty it in Finder to free this", openPath: "\(home)/.Trash"))
+        }
+        // Split the rest so nothing hides in one giant slice.
+        let inDev = { (p: String) in devRoots.contains { p.hasPrefix($0 + "/") } }
+        let inHome = { (p: String) in (p as NSString).deletingLastPathComponent == home }
+        let name = { (p: String) in (p as NSString).lastPathComponent }
+        let devTotal = r.folders.filter { inDev($0.path) }.reduce(0) { $0 + $1.bytes }
+        let projects = max(0, devTotal - wtBytes - totalBytes(nm) - totalBytes(media.filter { inDev($0.path) }))
+        let appData = r.folders.filter { $0.path.hasPrefix("\(home)/Library/") }
+        let cacheDirs: Set<String> = [".cache", ".npm", ".Trash"]
+        let tools = r.folders.filter { inHome($0.path) && (name($0.path).hasPrefix(".") || name($0.path) == "homebrew")
+                                       && !cacheDirs.contains(name($0.path)) }
+        let homeFolders = r.folders.filter { inHome($0.path) && !name($0.path).hasPrefix(".")
+                                             && !["homebrew", "Applications"].contains(name($0.path)) }
+        cats += [
+            Category(id: "system", title: "macOS", symbol: "apple.logo", color: .indigo, bytes: systemVolumesUsed(),
+                     note: "The system itself, Preboot and Recovery"),
+            Category(id: "apps", title: "Apps", symbol: "square.grid.2x2.fill", color: .blue, bytes: r.apps,
+                     note: "/Applications and ~/Applications", openPath: "/Applications"),
+            Category(id: "appdata", title: "App data", symbol: "folder.fill.badge.gearshape", color: .cyan,
+                     bytes: totalBytes(appData), note: "Application Support & Containers", items: appData),
+            Category(id: "tools", title: "Dev tools & AI CLIs", symbol: "terminal.fill", color: .brown,
+                     bytes: totalBytes(tools), note: "Hidden folders: .claude, .codex, .gemini, .local, homebrew…",
+                     items: tools),
+            Category(id: "projects", title: "Projects", symbol: "chevron.left.forwardslash.chevron.right", color: .mint,
+                     bytes: projects, note: "Code in Developer, minus worktrees & node_modules",
+                     items: r.folders.filter { inDev($0.path) }),
+            Category(id: "home", title: "Documents & home", symbol: "house.fill", color: .blue.opacity(0.6),
+                     bytes: totalBytes(homeFolders), note: "Documents, Downloads, Desktop, Pictures…", items: homeFolders),
+        ]
+        let known = cats.reduce(0) { $0 + max(0, $1.bytes) }
+        cats.append(Category(id: "other", title: "System data", symbol: "gearshape.2.fill", color: .gray,
+                             bytes: max(0, used - known),
+                             note: "Snapshots, logs, system caches and files apps can't read"))
+        cats.sort { $0.bytes > $1.bytes }
+        if r.trash < 0 {
+            cats.append(Category(id: "trash", title: "Trash", symbol: "trash.fill", color: Color(white: 0.55), bytes: -1,
+                                 note: "Give StorageBar Full Disk Access to measure", openPath: "\(home)/.Trash"))
+        }
+        return cats
+    }
+}
+
+// MARK: - Panel
+
+struct PanelActions {
+    var rescan: () -> Void
+    var clean: () -> Void
+    var settings: () -> Void
+    var quit: () -> Void
+    var open: (String) -> Void
+}
+
+struct PanelView: View {
+    @ObservedObject var store: Store
+    let actions: PanelActions
+    @State private var expanded: String?
+    @State private var showAll = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            header
+            CapacityBar(categories: store.categories, total: store.total)
+            if store.low { warning }
+            if store.report == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("First scan… about a minute and a half").font(.callout).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 20)
+                .frame(maxWidth: .infinity)
+            } else {
+                VStack(spacing: 2) {
+                    let cats = store.categories
+                    let biggest = cats.map(\.bytes).max() ?? 1
+                    ForEach(showAll ? cats : Array(cats.prefix(7))) { cat in
+                        CategoryRow(category: cat, maxBytes: biggest, expanded: $expanded, open: actions.open)
+                    }
+                    if cats.count > 7 {
+                        Button {
+                            withAnimation(.snappy(duration: 0.25)) { showAll.toggle() }
+                        } label: {
+                            Label(showAll ? "Show less" : "Show \(cats.count - 7) more",
+                                  systemImage: showAll ? "chevron.up" : "chevron.down")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            HistoryChart(history: store.history)
+            Divider()
+            footer
+        }
+        .padding(16)
+        .frame(width: 400)
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("MACINTOSH HD")
+                    .font(.caption2.weight(.semibold)).tracking(0.8)
+                    .foregroundStyle(.secondary)
+                Text(fmt(store.free))
+                    .font(.system(size: 36, weight: .bold, design: .rounded))
+                    .foregroundStyle(store.low ? Color.red : Color.primary)
+                    .contentTransition(.numericText())
+                Text("free of \(fmt(store.total))")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Donut(categories: store.categories, free: store.free, total: store.total, low: store.low)
+                .frame(width: 104, height: 104)
+        }
+    }
+
+    private var warning: some View {
+        Label("Under 20 GB free. Clean worktrees or caches below.", systemImage: "exclamationmark.triangle.fill")
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.red)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            TimelineView(.periodic(from: .now, by: 30)) { _ in
+                Text(statusText).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            let safeBytes = store.safeWorktrees.reduce(0) { $0 + $1.bytes }
+            Button(action: actions.clean) {
+                Label(store.cleaning ? "Checking…" : (safeBytes > 0 ? "Clean \(fmt(safeBytes))" : "Clean worktrees"),
+                      systemImage: "wand.and.sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .controlSize(.small)
+            .disabled(store.cleaning || store.report == nil)
+            .help("Remove worktrees that are clean and already merged or pushed. Asks first.")
+            IconButton(symbol: "arrow.clockwise", help: "Rescan now", busy: store.scanning, action: actions.rescan)
+            IconButton(symbol: "gearshape", help: "Open Storage Settings", action: actions.settings)
+            IconButton(symbol: "power", help: "Quit StorageBar", action: actions.quit)
+        }
+    }
+
+    private var statusText: String {
+        if store.scanning { return "Scanning…" }
+        guard let at = store.report?.at else { return "Not scanned yet" }
+        if Date().timeIntervalSince(at) < 60 { return "Scanned just now" }
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return "Scanned \(f.localizedString(for: at, relativeTo: Date()))"
+    }
+}
+
+struct Donut: View {
+    let categories: [Category]
+    let free: Int64
+    let total: Int64
+    let low: Bool
+
+    struct Slice: Identifiable { let id: String; let bytes: Int64; let color: Color }
+
+    var body: some View {
+        let slices = categories.filter { $0.bytes > 0 }.map { Slice(id: $0.id, bytes: $0.bytes, color: $0.color) }
+            + [Slice(id: "free", bytes: free, color: Color.primary.opacity(0.08))]
+        let pct = total > 0 ? Int((Double(total - free) / Double(total) * 100).rounded()) : 0
+        ZStack {
+            Chart(slices) { s in
+                SectorMark(angle: .value("Size", Double(s.bytes)), innerRadius: .ratio(0.66), angularInset: 1.2)
+                    .cornerRadius(3)
+                    .foregroundStyle(s.color.gradient)
+            }
+            .chartLegend(.hidden)
+            VStack(spacing: -2) {
+                Text("\(pct)%")
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .foregroundStyle(low ? Color.red : Color.primary)
+                Text("used").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct CapacityBar: View {
+    let categories: [Category]
+    let total: Int64
+
+    var body: some View {
+        GeometryReader { g in
+            HStack(spacing: 1.5) {
+                ForEach(categories.filter { $0.bytes > 0 }) { c in
+                    Rectangle()
+                        .fill(c.color.gradient)
+                        .frame(width: total > 0 ? max(2, g.size.width * CGFloat(c.bytes) / CGFloat(total)) : 0)
+                        .help("\(c.title) · \(fmt(c.bytes))")
+                }
+                Spacer(minLength: 0)
+            }
+            .background(Color.primary.opacity(0.08))
+            .clipShape(Capsule())
+        }
+        .frame(height: 10)
+    }
+}
+
+struct CategoryRow: View {
+    let category: Category
+    let maxBytes: Int64
+    @Binding var expanded: String?
+    let open: (String) -> Void
+    @State private var hover = false
+
+    private var isOpen: Bool { expanded == category.id }
+    private var canExpand: Bool { !category.items.isEmpty }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                if canExpand {
+                    withAnimation(.snappy(duration: 0.25)) { expanded = isOpen ? nil : category.id }
+                } else if let p = category.openPath {
+                    open(p)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: category.symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(category.color.gradient, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(category.title).font(.system(size: 13, weight: .medium))
+                            Spacer()
+                            Text(fmt(category.bytes))
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                        }
+                        GeometryReader { g in
+                            Capsule().fill(Color.primary.opacity(0.08))
+                                .overlay(alignment: .leading) {
+                                    Capsule().fill(category.color.gradient)
+                                        .frame(width: maxBytes > 0 && category.bytes > 0
+                                               ? max(3, g.size.width * CGFloat(category.bytes) / CGFloat(maxBytes)) : 0)
+                                }
+                        }
+                        .frame(height: 4)
+                        Text(category.note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Image(systemName: canExpand ? "chevron.right" : "arrow.up.forward.square")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .opacity(canExpand || category.openPath != nil ? 1 : 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 8)
+                .contentShape(Rectangle())
+                .background(hover ? Color.primary.opacity(0.06) : .clear,
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .onHover { hover = $0 }
+
+            if isOpen {
+                VStack(spacing: 0) {
+                    ForEach(category.items.prefix(8), id: \.path) { item in
+                        ItemRow(item: item, color: category.color, open: open)
+                    }
+                    if category.items.count > 8 {
+                        Text("+ \(category.items.count - 8) more")
+                            .font(.caption).foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                    }
+                }
+                .padding(.leading, 38)
+                .padding(.bottom, 4)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+}
+
+struct ItemRow: View {
+    let item: Item
+    let color: Color
+    let open: (String) -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button { open(item.path) } label: {
+            HStack(spacing: 8) {
+                Circle().fill(color.opacity(0.8)).frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(item.name)
+                        .font(.system(size: 12))
+                        .lineLimit(1).truncationMode(.middle)
+                    if !item.note.isEmpty {
+                        Text(item.note).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
+                Text(fmt(item.bytes)).font(.system(size: 12, design: .rounded)).monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(hover ? Color.primary.opacity(0.06) : .clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help("Open \(short(item.path)) in Finder")
+    }
+}
+
+struct HistoryChart: View {
+    let history: [Sample]
+
+    var body: some View {
+        let recent = history.filter { Date().timeIntervalSince($0.date) < 7 * 86_400 }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Free space · last 7 days").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                if let first = recent.first, let last = recent.last, recent.count > 1 {
+                    let delta = last.free - first.free
+                    Text("\(delta >= 0 ? "+" : "−")\(fmt(abs(delta)))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(delta >= 0 ? Color.green : Color.red)
+                }
+            }
+            if recent.count < 3 {
+                Text("Recording free space every 20 minutes. The trend appears in about an hour.")
+                    .font(.caption).foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            } else {
+                Chart {
+                    ForEach(recent) { s in
+                        AreaMark(x: .value("Time", s.date), y: .value("Free", gb(s.free)))
+                            .foregroundStyle(LinearGradient(colors: [.accentColor.opacity(0.35), .accentColor.opacity(0.02)],
+                                                            startPoint: .top, endPoint: .bottom))
+                            .interpolationMethod(.monotone)
+                        LineMark(x: .value("Time", s.date), y: .value("Free", gb(s.free)))
+                            .foregroundStyle(Color.accentColor)
+                            .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .interpolationMethod(.monotone)
+                    }
+                    RuleMark(y: .value("Low", gb(lowSpaceBytes)))
+                        .foregroundStyle(Color.red.opacity(0.6))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
+                .chartYAxis {
+                    AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { v in
+                        AxisGridLine()
+                        AxisValueLabel { Text("\(Int(v.as(Double.self) ?? 0)) GB") }
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                        AxisValueLabel(format: .dateTime.weekday(.abbreviated))
+                    }
+                }
+                .frame(height: 84)
+            }
+        }
+    }
+
+    private func gb(_ b: Int64) -> Double { Double(b) / 1_000_000_000 }
+}
+
+struct IconButton: View {
+    let symbol: String
+    let help: String
+    var busy = false
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if busy { ProgressView().controlSize(.mini) } else { Image(systemName: symbol) }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .frame(width: 24, height: 24)
+            .background(hover ? Color.primary.opacity(0.1) : .clear, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .onHover { hover = $0 }
+        .help(help)
+    }
+}
+
+// MARK: - App
+
+final class App: NSObject, NSApplicationDelegate {
+    let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let popover = NSPopover()
+    let store = Store()
+    let queue = DispatchQueue(label: "storagebar.scan", qos: .utility)
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        status.button?.image = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "Storage")
+        status.button?.imagePosition = .imageLeading
+        status.button?.target = self
+        status.button?.action = #selector(togglePanel)
+
+        let actions = PanelActions(
+            rescan: { [weak self] in self?.rescan() },
+            clean: { [weak self] in self?.clean() },
+            settings: { [weak self] in
+                self?.popover.performClose(nil)
+                if let u = URL(string: "x-apple.systempreferences:com.apple.settings.Storage") { NSWorkspace.shared.open(u) }
+            },
+            quit: { NSApp.terminate(nil) },
+            open: { [weak self] path in
+                self?.popover.performClose(nil)
+                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            })
+        let host = NSHostingController(rootView: PanelView(store: store, actions: actions))
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        popover.behavior = .transient
+        popover.animates = true
+
+        updateBar()
+        rescan()
+        Timer.scheduledTimer(withTimeInterval: freeSpaceEvery, repeats: true) { [weak self] _ in self?.updateBar() }
+        Timer.scheduledTimer(withTimeInterval: fullScanEvery, repeats: true) { [weak self] _ in self?.rescan() }
+    }
+
+    @objc func togglePanel() {
+        if popover.isShown {
+            popover.performClose(nil)
+        } else if let button = status.button {
+            updateBar()
+            NSApp.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+
+    func updateBar() {
+        store.refreshFree()
+        var attrs: [NSAttributedString.Key: Any] = [.font: NSFont.menuBarFont(ofSize: 0)]
+        if store.low { attrs[.foregroundColor] = NSColor.systemRed }
+        status.button?.attributedTitle = NSAttributedString(string: " " + fmt(store.free), attributes: attrs)
+        status.button?.contentTintColor = store.low ? .systemRed : nil
+    }
+
+    func rescan() {
+        if store.scanning { return }
+        store.scanning = true
+        queue.async {
+            let r = scanAll()
+            DispatchQueue.main.async {
+                withAnimation(.smooth) {
+                    self.store.report = r
+                    self.store.scanning = false
+                }
+                self.updateBar()
+            }
+        }
+    }
+
+    func clean() {
+        guard !store.cleaning, let r = store.report else { return }
+        store.cleaning = true
+        queue.async {
+            // Refresh remote branches so "merged/pushed" is current, then re-check everything.
+            for repo in Set(r.worktrees.map { $0.repo }) { git(repo, "fetch", "--all", "--prune", "-q") }
+            let busy = busyPaths()
+            let candidates = scanWorktrees().filter { w in
+                w.safeToRemove && !busy.contains { $0 == w.path || $0.hasPrefix(w.path + "/") }
+            }
+            DispatchQueue.main.async { self.confirm(candidates) }
+        }
+    }
+
+    func confirm(_ candidates: [Worktree]) {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        guard !candidates.isEmpty else {
+            let a = NSAlert()
+            a.messageText = "Nothing to clean"
+            a.informativeText = "Every worktree either has uncommitted changes, has commits that aren't merged or pushed, or is open in an app."
+            a.runModal()
+            store.cleaning = false
+            return
+        }
+        let bytes = candidates.reduce(0) { $0 + $1.bytes }
+        var list = candidates.prefix(20).map { "• \($0.name)  (\(fmt($0.bytes)), \($0.state))" }
+        if candidates.count > 20 { list.append("…and \(candidates.count - 20) more") }
+        let a = NSAlert()
+        a.messageText = "Remove \(candidates.count) worktree\(candidates.count == 1 ? "" : "s") and free \(fmt(bytes))?"
+        a.informativeText = "Each one has no uncommitted changes, its commits are already merged or pushed, "
+            + "and no app or terminal is using it. Branches and commits are kept.\n\n" + list.joined(separator: "\n")
+        a.addButton(withTitle: "Remove \(candidates.count)")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else {
+            store.cleaning = false
+            return
+        }
+        queue.async {
+            // Plain `git worktree remove` (no --force): git itself refuses anything with changes.
+            let failed = candidates.filter { git($0.repo, "worktree", "remove", $0.path).code != 0 }
+            DispatchQueue.main.async {
+                self.store.cleaning = false
+                let removed = candidates.count - failed.count
+                let done = NSAlert()
+                done.messageText = "Removed \(removed) worktree\(removed == 1 ? "" : "s")"
+                if !failed.isEmpty {
+                    done.informativeText = "Git kept these:\n" + failed.map { "• \($0.name)" }.joined(separator: "\n")
+                }
+                done.runModal()
+                self.rescan()
+            }
+        }
+    }
+}
+
+// `StorageBar --report` prints one scan to the terminal and exits (handy for checking numbers).
+if CommandLine.arguments.contains("--report") {
+    let (free, size) = diskSpace()
+    let r = scanAll()
+    print("Free \(fmt(free)) of \(fmt(size))")
+    print("Worktrees \(fmt(r.worktrees.reduce(0) { $0 + $1.bytes })) (\(r.worktrees.count), \(r.worktrees.filter { $0.safeToRemove }.count) safe to clean)")
+    for (label, items) in [("node_modules", r.nodeModules), ("Caches", r.caches), ("Media", r.media), ("Biggest folders", r.folders)] {
+        print("\(label) \(fmt(totalBytes(items))) (\(items.count))")
+        items.prefix(5).forEach { print("   \(fmt($0.bytes))  \($0.name) \($0.note)") }
+    }
+    print("Trash \(fmt(r.trash))\nSwap \(fmt(r.swap))")
+    exit(0)
+}
+
+// `StorageBar --snapshot out.png [dark] [open-id]` renders the panel to an image (for checking the design).
+if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
+    let args = CommandLine.arguments
+    let store = Store()
+    store.report = scanAll()
+    let dark = args.contains("dark")
+    let actions = PanelActions(rescan: {}, clean: {}, settings: {}, quit: {}, open: { _ in })
+    let view = PanelView(store: store, actions: actions)
+        .background(dark ? Color(white: 0.16) : Color(white: 0.97))
+        .environment(\.colorScheme, dark ? .dark : .light)
+    MainActor.assumeIsolated {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        if let img = renderer.nsImage, let tiff = img.tiffRepresentation,
+           let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: args[i + 1]))
+        }
+    }
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = App()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
