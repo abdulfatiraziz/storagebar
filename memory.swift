@@ -191,9 +191,19 @@ final class ProcessSampler {
 struct DiagEvent: Identifiable {
     var file: String
     var date: Date
-    var title: String      // "Out of memory" or the process name
-    var detail: String     // largest process, or "disk writes · 8.6 GB over 6 h"
+    var title: String      // clean app name: "Claude", "Google Chrome", "WindowServer"
+    var detail: String     // "Out of memory · biggest app", "Disk writes · 8.6 GB in 6.0 h", "CPU 55% for 2 min"
+    var isJetsam = false
     var id: String { file }
+}
+
+/// "Claude Helper (Renderer)" → "Claude", "Google Chrome Helper (Aperitif)" → "Google Chrome".
+func cleanAppName(_ process: String) -> String {
+    var n = process
+    for cut in [" Helper", " (", " Framework"] {
+        if let r = n.range(of: cut) { n = String(n[..<r.lowerBound]) }
+    }
+    return n.isEmpty ? process : n
 }
 
 struct Diagnostics {
@@ -243,8 +253,9 @@ final class DiagnosticsReader {
         if let r = text.range(of: "\"largestProcess\" : \"") {
             largest = String(text[r.upperBound...].prefix { $0 != "\"" })
         }
-        return DiagEvent(file: path, date: mod, title: "Out of memory",
-                         detail: largest.isEmpty ? "macOS closed apps to free RAM" : "biggest: \(largest)")
+        return DiagEvent(file: path, date: mod, title: largest.isEmpty ? "Out of memory" : cleanAppName(largest),
+                         detail: largest.isEmpty ? "macOS closed apps to free RAM" : "Out of memory · was the biggest app",
+                         isJetsam: true)
     }
 
     private func parseReport(_ path: String, _ name: String, _ mod: Date) -> DiagEvent {
@@ -255,13 +266,14 @@ final class DiagnosticsReader {
             if fields[key] == nil { fields[key] = String(line[line.index(after: colon)...]).trimmed }
         }
         let command = fields["Command"] ?? String(name.prefix { $0 != "_" })
-        let event = fields["Event"] ?? "resource report"
+        let raw = fields["Event"] ?? "resource report"
+        let event = raw.prefix(1).uppercased() + raw.dropFirst()
         var detail = event
         if let w = fields["Writes caused"], let dur = fields["Writes duration"] {
             let mb = Double(w.prefix { $0.isNumber || $0 == "." }) ?? 0
-            detail += " · " + (mb >= 1000 ? String(format: "%.1f GB", mb / 1000) : "\(Int(mb)) MB") + " in \(hours(dur))"
-        } else if let cpu = fields["CPU"], let avg = cpu.range(of: #"\(\d+% cpu average\)"#, options: .regularExpression) {
-            detail += " · " + cpu[avg].dropFirst().dropLast().replacingOccurrences(of: " cpu average", with: " avg")
+            detail = "Disk writes · " + (mb >= 1000 ? String(format: "%.1f GB", mb / 1000) : "\(Int(mb)) MB") + " in \(hours(dur))"
+        } else if let cpu = fields["CPU"], let avg = cpu.range(of: #"\d+% cpu average"#, options: .regularExpression) {
+            detail = "CPU " + cpu[avg].replacingOccurrences(of: " cpu average", with: "")
                 + (fields["CPU duration"].map { " for \(hours($0))" } ?? "")
         }
         var date = mod
@@ -271,7 +283,7 @@ final class DiagnosticsReader {
             f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
             date = f.date(from: ds) ?? mod
         }
-        return DiagEvent(file: path, date: date, title: command, detail: detail)
+        return DiagEvent(file: path, date: date, title: cleanAppName(command), detail: detail)
     }
 
     private func hours(_ seconds: String) -> String {

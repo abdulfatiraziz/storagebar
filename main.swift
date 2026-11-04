@@ -250,6 +250,7 @@ struct PanelView: View {
                         .buttonStyle(.plain)
                     }
                 }
+                .padding(.horizontal, -8)   // rows pad 8 pt inside their hover background; this lines icons up with the header
             }
             HistoryChart(history: store.history)
             Divider()
@@ -562,6 +563,36 @@ struct IconButton: View {
 let memoryLiveEvery: TimeInterval = 3        // while the Memory tab is open
 let memoryBackgroundEvery: TimeInterval = 15 // otherwise: RAM/pressure/swap only, for the menu bar warning
 
+/// The drive icon follows the menu bar's own color (template) unless the disk is low, then it's red.
+/// Menu bar buttons ignore contentTintColor for template images, so colors are baked into the image.
+func menuBarDriveIcon(low: Bool) -> NSImage? {
+    guard let base = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "Free disk space") else { return nil }
+    if !low { base.isTemplate = true; return base }
+    let img = base.withSymbolConfiguration(.init(paletteColors: [.systemRed])) ?? base
+    img.isTemplate = false
+    return img
+}
+
+/// " 36.3 GB" in the menu bar font, plus an amber (pressure warning or swap high) or red (critical)
+/// memory chip when RAM is tight.
+func menuBarTitle(free: Int64, low: Bool, memLevel: Int) -> NSAttributedString {
+    let font = NSFont.menuBarFont(ofSize: 0)
+    var attrs: [NSAttributedString.Key: Any] = [.font: font]
+    if low { attrs[.foregroundColor] = NSColor.systemRed }
+    let title = NSMutableAttributedString(string: " " + fmt(free), attributes: attrs)
+    if memLevel > 0, let chip = NSImage(systemSymbolName: "memorychip.fill", accessibilityDescription: "Memory is tight")?
+        .withSymbolConfiguration(.init(pointSize: font.pointSize, weight: .regular)
+            .applying(.init(paletteColors: [memLevel == 2 ? .systemRed : .systemOrange]))) {
+        chip.isTemplate = false
+        let a = NSTextAttachment()
+        a.image = chip
+        a.bounds = CGRect(x: 0, y: (font.capHeight - chip.size.height) / 2, width: chip.size.width, height: chip.size.height)
+        title.append(NSAttributedString(string: "  ", attributes: [.font: font]))
+        title.append(NSAttributedString(attachment: a))
+    }
+    return title
+}
+
 final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let popover = NSPopover()
@@ -572,7 +603,6 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var pressureSource: DispatchSourceMemoryPressure?
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        status.button?.image = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "Storage")
         status.button?.imagePosition = .imageLeading
         status.button?.target = self
         status.button?.action = #selector(togglePanel)
@@ -633,21 +663,14 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func updateBar() {
         store.refreshFree()
-        var attrs: [NSAttributedString.Key: Any] = [.font: NSFont.menuBarFont(ofSize: 0)]
-        if store.low { attrs[.foregroundColor] = NSColor.systemRed }
-        status.button?.attributedTitle = NSAttributedString(string: " " + fmt(store.free), attributes: attrs)
         updateBarIcon()
     }
 
-    /// The icon switches to a memory chip, amber or red, when RAM is tight; otherwise it's the drive.
+    /// Disk icon + free disk space, always. When RAM is tight a colored memory chip is added after the number.
     func updateBarIcon() {
-        let level = mem.alertLevel
         let s = mem.stats
-        let symbol = level > 0 ? "memorychip.fill" : "internaldrive"
-        if status.button?.image?.accessibilityDescription != symbol {
-            status.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)
-        }
-        status.button?.contentTintColor = level == 2 ? .systemRed : level == 1 ? .systemOrange : store.low ? .systemRed : nil
+        status.button?.image = menuBarDriveIcon(low: store.low)
+        status.button?.attributedTitle = menuBarTitle(free: store.free, low: store.low, memLevel: mem.alertLevel)
         status.button?.toolTip = "\(fmt(store.free)) free on disk\n"
             + "Memory \(fmtMem(s.used)) of \(fmtMem(s.total)) · pressure \(s.pressure.label.lowercased()) · swap \(fmtMem(s.swapUsed))"
     }
@@ -796,6 +819,28 @@ if CommandLine.arguments.contains("--memory") {
     exit(0)
 }
 
+// `StorageBar --menubar-snapshot out.png` draws the menu bar item in its three memory states (for checking).
+if let i = CommandLine.arguments.firstIndex(of: "--menubar-snapshot"), i + 1 < CommandLine.arguments.count {
+    let free = diskSpace().free
+    let size = NSSize(width: 200, height: 3 * 26)
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 400, pixelsHigh: Int(size.height) * 2, bitsPerSample: 8,
+                               samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                               bytesPerRow: 0, bitsPerPixel: 0)!
+    rep.size = size
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSColor(white: 0.93, alpha: 1).setFill()
+    NSRect(origin: .zero, size: size).fill()
+    for level in 0...2 {
+        let y = size.height - CGFloat(level + 1) * 26 + 6
+        menuBarDriveIcon(low: false)?.draw(in: NSRect(x: 8, y: y, width: 16, height: 14))
+        menuBarTitle(free: free, low: false, memLevel: level).draw(at: NSPoint(x: 26, y: y - 1))
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+    exit(0)
+}
+
 // `StorageBar --snapshot out.png [dark] [open-id]` renders the panel to an image (for checking the design).
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
     let args = CommandLine.arguments
@@ -819,11 +864,19 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     let view = PanelView(store: store, mem: mem, actions: actions)
         .background(dark ? Color(white: 0.16) : Color(white: 0.97))
         .environment(\.colorScheme, dark ? .dark : .light)
+        .environment(\.controlActiveState, .key)
     MainActor.assumeIsolated {
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2
-        if let img = renderer.nsImage, let tiff = img.tiffRepresentation,
-           let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+        renderer.isOpaque = true
+        renderer.colorMode = .nonLinear   // plain 8-bit sRGB; the default can come out as HDR and look washed out
+        // Redraw into an 8-bit sRGB context: the renderer's own image can carry an HDR profile and look washed out.
+        if let cg = renderer.cgImage, let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+           let ctx = CGContext(data: nil, width: cg.width, height: cg.height, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+           case _ = ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height)),
+           let flat = ctx.makeImage(),
+           let png = NSBitmapImageRep(cgImage: flat).representation(using: .png, properties: [:]) {
             try? png.write(to: URL(fileURLWithPath: args[i + 1]))
         }
     }
