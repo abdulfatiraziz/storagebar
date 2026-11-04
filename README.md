@@ -43,6 +43,9 @@ StorageBar shows all of it in one glance and keeps the number in your menu bar, 
 | 🎬 **Media finder** | Videos and audio over 10 MB, found instantly through Spotlight. |
 | 🍎 **Explains "System Data"** | Splits macOS, swap and system data out from your own files. |
 | 📈 **Free-space history** | A 7-day trend line, so you can see what filled the disk and when. |
+| 🧠 **Memory tab** | RAM used vs total, memory pressure (normal / warning / critical, like Activity Monitor), compressed memory, swap, and swap-ins/outs since boot, live every 3 s while open. |
+| 📊 **Top apps by RAM** | Helpers and renderers grouped under their app (every Chrome Helper counts as Chrome), with CPU %. Also counts open Claude Code sessions and nudges you to archive finished ones. |
+| 🚨 **Freeze warnings** | The menu bar icon turns into an amber memory chip when pressure is high or swap passes 2 GB, and red when pressure is critical. Shows this week's out-of-memory (Jetsam) events and disk-write / CPU reports for Chrome, Claude, Slack and WindowServer. |
 | 🔄 **Background rescans** | A full scan every 30 minutes, about 90 seconds at low priority. Free space updates every minute. |
 | 🔒 **Private** | Runs fully offline. No analytics, no network, no account. |
 
@@ -80,7 +83,13 @@ The drive icon with your free space appears in the menu bar. Click it to open th
   defaults write com.abdulfatiraziz.storagebar devRoots -array Developer Projects Work
   ```
 
-- **From the terminal:** `~/Applications/StorageBar.app/Contents/MacOS/StorageBar --report` prints a scan.
+- **Memory tab:** switch with the Disk / Memory tabs at the top. Hover an app to quit it; StorageBar asks first and sends a normal quit (never a force quit), so the app can still ask you to save. Click an event to open its report in Console. Change the swap warning level with:
+
+  ```bash
+  defaults write com.abdulfatiraziz.storagebar swapWarnGB -float 3
+  ```
+
+- **From the terminal:** `~/Applications/StorageBar.app/Contents/MacOS/StorageBar --report` prints a disk scan, `--memory` prints the memory numbers and top apps.
 
 ## How it works
 
@@ -92,6 +101,12 @@ The drive icon with your free space appears in the menu bar. Click it to open th
 | Media | Spotlight (`mdfind`) for audio and video files over 10 MB. |
 | macOS | APFS system, Preboot, Recovery and Update volumes. |
 | System data | Whatever is left: snapshots, logs, and files apps aren't allowed to read. |
+
+| Memory | `host_statistics64` (app, wired, compressed, cached, swap-ins/outs), `sysctl vm.swapusage` and `kern.memorystatus_vm_pressure_level`, plus a memory-pressure dispatch source so the bar reacts at once. |
+| Top apps | `proc_listallpids` + `proc_pid_rusage` (physical footprint, the same "Memory" Activity Monitor shows, and CPU time). Each process is grouped under its `.app`, or under the nearest parent app, so MCP servers and shells started by Claude Code count as Claude. Only your own processes are readable, so system daemons aren't listed. |
+| Out-of-memory events | `JetsamEvent-*.ips` and `.diag` files in `/Library/Logs/DiagnosticReports` from the last 7 days. Each file is parsed once. |
+
+Memory is read with kernel calls, not by running `top` or `ps`: a background check every 15 seconds for the menu bar, and the full process list every 3 seconds only while the Memory tab is open (about 7 ms each time). The memory monitor only reads; it never quits or kills anything by itself.
 
 Every scan stays on your internal disk (`du -x`, `find -x`), skips network mounts such as `~/OrbStack`, and times out any folder stuck behind a privacy prompt, so a scan never hangs.
 
@@ -112,6 +127,9 @@ Click **Clean** in StorageBar. It removes only worktrees whose work is already m
 **Is StorageBar a free alternative to DaisyDisk, CleanMyMac, GrandPerspective or OmniDiskSweeper?**
 For developers, yes. It's free and open source, and it understands git worktrees, `node_modules` and dev caches, which general-purpose disk tools don't. It never deletes anything without asking.
 
+**Why does my Mac freeze for a second when I switch apps?**
+Usually RAM. When memory pressure is high, macOS compresses and swaps memory to disk, and the app you switch to has to be read back first. The Memory tab shows the pressure, how much was swapped since boot, which apps (Chrome, Electron apps, Claude Code sessions) use the most, and whether macOS had to close apps for memory this week.
+
 **Does it send any data anywhere?**
 No. It has no network code except the `git fetch` you trigger when cleaning worktrees.
 
@@ -122,7 +140,7 @@ No. It has no network code except the `git fetch` you trigger when cleaning work
 swift tools/make-icon.swift docs/icon.png    # re-render the app icon
 ```
 
-Project layout: `scanner.swift` (measuring), `main.swift` (menu bar app and SwiftUI panel), `tools/` (icon and banner renderers).
+Project layout: `scanner.swift` (disk measuring), `memory.swift` (RAM, pressure, processes, diagnostic reports), `memorypanel.swift` (Memory tab), `main.swift` (menu bar app and SwiftUI panel), `tools/` (icon and banner renderers).
 
 ## Contributing
 

@@ -1,5 +1,6 @@
 // StorageBar: menu bar app that shows free disk space and what is using it
-// (worktrees, node_modules, caches, media, Trash, swap, biggest folders).
+// (worktrees, node_modules, caches, media, Trash, swap, biggest folders), plus a live Memory tab
+// (RAM, pressure, swap, top apps, out-of-memory events; see memory.swift).
 // Build with ./build.sh. Nothing is ever deleted without a confirmation dialog.
 import AppKit
 import Charts
@@ -39,6 +40,10 @@ final class Store: ObservableObject {
     @Published var scanning = false
     @Published var cleaning = false
     @Published var history: [Sample] = []
+    /// "disk" or "memory": which tab the panel shows. Remembered between launches.
+    @Published var tab = UserDefaults.standard.string(forKey: "tab") ?? "disk" {
+        didSet { UserDefaults.standard.set(tab, forKey: "tab") }
+    }
 
     var low: Bool { free < lowSpaceBytes }
     var used: Int64 { max(0, total - free) }
@@ -141,16 +146,78 @@ struct PanelActions {
     var settings: () -> Void
     var quit: () -> Void
     var open: (String) -> Void
+    var showMemory: () -> Void = {}
+    var quitApp: (AppUsage) -> Void = { _ in }
+    var activityMonitor: () -> Void = {}
 }
 
 struct PanelView: View {
     @ObservedObject var store: Store
+    @ObservedObject var mem: MemoryStore
     let actions: PanelActions
     @State private var expanded: String?
     @State private var showAll = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            tabPicker
+            if store.tab == "memory" {
+                MemoryPanel(mem: mem, quit: actions.quitApp, open: actions.open)
+                Divider()
+                memoryFooter
+            } else {
+                diskPanel
+            }
+        }
+        .padding(16)
+        .frame(width: 400)
+        .onChange(of: store.tab) { _, tab in if tab == "memory" { actions.showMemory() } }
+    }
+
+    private var tabPicker: some View {
+        HStack(spacing: 2) {
+            tabButton("disk", "Disk", "internaldrive", dot: store.low ? .red : nil)
+            tabButton("memory", "Memory", "memorychip",
+                      dot: mem.alertLevel == 2 ? .red : mem.alertLevel == 1 ? .orange : nil)
+        }
+        .padding(2)
+        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func tabButton(_ id: String, _ title: String, _ symbol: String, dot: Color?) -> some View {
+        let on = store.tab == id
+        return Button {
+            withAnimation(.snappy(duration: 0.2)) { store.tab = id }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                Text(title)
+                if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
+            }
+            .font(.system(size: 12, weight: on ? .semibold : .regular))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .background(on ? Color(nsColor: .controlBackgroundColor) : .clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .shadow(color: .black.opacity(on ? 0.12 : 0), radius: 1, y: 0.5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var memoryFooter: some View {
+        HStack(spacing: 6) {
+            Text("Live · updates every \(Int(memoryLiveEvery)) s").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button(action: actions.activityMonitor) {
+                Label("Activity Monitor", systemImage: "chart.bar.xaxis")
+            }
+            .controlSize(.small)
+            IconButton(symbol: "power", help: "Quit StorageBar", action: actions.quit)
+        }
+    }
+
+    @ViewBuilder private var diskPanel: some View {
             header
             CapacityBar(categories: store.categories, total: store.total)
             if store.low { warning }
@@ -187,9 +254,6 @@ struct PanelView: View {
             HistoryChart(history: store.history)
             Divider()
             footer
-        }
-        .padding(16)
-        .frame(width: 400)
     }
 
     private var header: some View {
@@ -495,11 +559,17 @@ struct IconButton: View {
 
 // MARK: - App
 
-final class App: NSObject, NSApplicationDelegate {
+let memoryLiveEvery: TimeInterval = 3        // while the Memory tab is open
+let memoryBackgroundEvery: TimeInterval = 15 // otherwise: RAM/pressure/swap only, for the menu bar warning
+
+final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let popover = NSPopover()
     let store = Store()
+    let mem = MemoryStore()
     let queue = DispatchQueue(label: "storagebar.scan", qos: .utility)
+    var liveTimer: Timer?
+    var pressureSource: DispatchSourceMemoryPressure?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         status.button?.image = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "Storage")
@@ -518,16 +588,36 @@ final class App: NSObject, NSApplicationDelegate {
             open: { [weak self] path in
                 self?.popover.performClose(nil)
                 NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            },
+            showMemory: { [weak self] in self?.liveTick() },
+            quitApp: { [weak self] app in self?.confirmQuit(app) },
+            activityMonitor: { [weak self] in
+                self?.popover.performClose(nil)
+                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
             })
-        let host = NSHostingController(rootView: PanelView(store: store, actions: actions))
+        let host = NSHostingController(rootView: PanelView(store: store, mem: mem, actions: actions))
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
 
         updateBar()
         rescan()
         Timer.scheduledTimer(withTimeInterval: freeSpaceEvery, repeats: true) { [weak self] _ in self?.updateBar() }
+        let bg = Timer.scheduledTimer(withTimeInterval: memoryBackgroundEvery, repeats: true) { [weak self] _ in
+            self?.mem.tick()
+            self?.updateBarIcon()
+        }
+        bg.tolerance = 5
+        // The kernel tells us the moment pressure changes, so the bar reacts before the next tick.
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        src.setEventHandler { [weak self] in
+            self?.mem.tick()
+            self?.updateBarIcon()
+        }
+        src.resume()
+        pressureSource = src
         Timer.scheduledTimer(withTimeInterval: fullScanEvery, repeats: true) { [weak self] _ in self?.rescan() }
     }
 
@@ -546,7 +636,60 @@ final class App: NSObject, NSApplicationDelegate {
         var attrs: [NSAttributedString.Key: Any] = [.font: NSFont.menuBarFont(ofSize: 0)]
         if store.low { attrs[.foregroundColor] = NSColor.systemRed }
         status.button?.attributedTitle = NSAttributedString(string: " " + fmt(store.free), attributes: attrs)
-        status.button?.contentTintColor = store.low ? .systemRed : nil
+        updateBarIcon()
+    }
+
+    /// The icon switches to a memory chip, amber or red, when RAM is tight; otherwise it's the drive.
+    func updateBarIcon() {
+        let level = mem.alertLevel
+        let s = mem.stats
+        let symbol = level > 0 ? "memorychip.fill" : "internaldrive"
+        if status.button?.image?.accessibilityDescription != symbol {
+            status.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)
+        }
+        status.button?.contentTintColor = level == 2 ? .systemRed : level == 1 ? .systemOrange : store.low ? .systemRed : nil
+        status.button?.toolTip = "\(fmt(store.free)) free on disk\n"
+            + "Memory \(fmtMem(s.used)) of \(fmtMem(s.total)) · pressure \(s.pressure.label.lowercased()) · swap \(fmtMem(s.swapUsed))"
+    }
+
+    // MARK: Memory tab
+
+    func popoverDidShow(_ n: Notification) {
+        liveTick()
+        liveTimer?.invalidate()
+        liveTimer = Timer.scheduledTimer(withTimeInterval: memoryLiveEvery, repeats: true) { [weak self] _ in self?.liveTick() }
+        liveTimer?.tolerance = 0.5
+    }
+
+    func popoverDidClose(_ n: Notification) {
+        liveTimer?.invalidate()
+        liveTimer = nil
+    }
+
+    /// Full process sample, only while the panel is open on the Memory tab.
+    func liveTick() {
+        guard popover.isShown, store.tab == "memory" else { return }
+        mem.tick()
+        mem.sampleApps { [weak self] in self?.updateBarIcon() }
+    }
+
+    /// Normal quit (like Cmd-Q), never force: the app can still ask to save. Always asks first.
+    func confirmQuit(_ app: AppUsage) {
+        guard let b = app.bundlePath, b != Bundle.main.bundlePath,
+              let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.path == b }) else { return }
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Quit \(app.name)?"
+        var info = "It's using about \(fmtMem(app.bytes)). \(app.name) gets a normal quit, so it can still ask you to save your work."
+        if app.claudeSessions > 0 {
+            info += "\n\nThis also stops \(app.claudeSessions) running Claude Code session\(app.claudeSessions == 1 ? "" : "s"). "
+                + "Archiving finished sessions in the Claude app is usually enough."
+        }
+        a.informativeText = info
+        a.addButton(withTitle: "Quit \(app.name)")
+        a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { running.terminate() }
     }
 
     func rescan() {
@@ -634,14 +777,46 @@ if CommandLine.arguments.contains("--report") {
     exit(0)
 }
 
+// `StorageBar --memory` prints RAM, pressure, swap, top apps and recent out-of-memory events.
+if CommandLine.arguments.contains("--memory") {
+    let mem = MemoryStore()
+    mem.sampleNow()
+    Thread.sleep(forTimeInterval: 1)   // a second sample gives CPU %
+    mem.sampleNow()
+    let s = mem.stats
+    print("Used \(fmtMem(s.used)) of \(fmtMem(s.total)) · app \(fmtMem(s.app)) · wired \(fmtMem(s.wired)) · compressed \(fmtMem(s.compressed)) · cached \(fmtMem(s.cached))")
+    print("Pressure \(s.pressure.label) (\(s.freePercent)% free) · swap \(fmtMem(s.swapUsed)) of \(fmtMem(s.swapTotal)) · swapins \(s.swapins) · swapouts \(s.swapouts)")
+    print("Claude Code sessions: \(mem.claudeSessions)")
+    for a in mem.apps.prefix(12) {
+        print(String(format: "   %@  %5.1f%% CPU  %3d proc  %@", fmtMem(a.bytes), a.cpu, a.processes, a.name))
+    }
+    let d = mem.diagnostics
+    print("Out-of-memory events (7 days): \(d.jetsams.count)\(d.readable ? "" : " (can't read \(diagnosticsDir))")")
+    for e in d.jetsams + d.reports { print("   \(e.date.formatted(date: .abbreviated, time: .shortened))  \(e.title): \(e.detail)") }
+    exit(0)
+}
+
 // `StorageBar --snapshot out.png [dark] [open-id]` renders the panel to an image (for checking the design).
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
     let args = CommandLine.arguments
     let store = Store()
-    store.report = scanAll()
+    let mem = MemoryStore()
+    if args.contains("memory") {
+        store.tab = "memory"
+        mem.sampleNow()
+        Thread.sleep(forTimeInterval: 1)
+        mem.sampleNow()
+        for i in 0..<30 {   // fake an hour of history so the chart renders
+            mem.history.append(MemPoint(date: Date().addingTimeInterval(Double(i - 30) * 120),
+                                        used: mem.stats.used - Int64(30 - i) * 40_000_000, pressure: i > 24 ? .warning : .normal))
+        }
+    } else {
+        store.tab = "disk"
+        store.report = scanAll()
+    }
     let dark = args.contains("dark")
     let actions = PanelActions(rescan: {}, clean: {}, settings: {}, quit: {}, open: { _ in })
-    let view = PanelView(store: store, actions: actions)
+    let view = PanelView(store: store, mem: mem, actions: actions)
         .background(dark ? Color(white: 0.16) : Color(white: 0.97))
         .environment(\.colorScheme, dark ? .dark : .light)
     MainActor.assumeIsolated {
