@@ -33,9 +33,9 @@ func compactCount(_ n: UInt64) -> String {
 }
 
 /// Rows extend their hover highlight this far past the content edge, so their text still lines up with headers.
-private let rowBleed: CGFloat = 6
+let rowBleed: CGFloat = 6
 
-private struct SectionHeader<Trailing: View>: View {
+struct SectionHeader<Trailing: View>: View {
     let title: String
     @ViewBuilder var trailing: Trailing
     var body: some View {

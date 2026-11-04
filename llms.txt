@@ -6,6 +6,7 @@
 - Categories: git worktrees (Claude Code, Codex, Cursor), node_modules, caches (npm, pnpm, Homebrew, ~/.cache, app caches), app data, dev tools and AI CLI folders (~/.claude, ~/.codex, ~/.gemini, ~/.local), apps, media, swap, macOS volumes and System Data.
 - Its safe cleanup removes only git worktrees that are clean, already merged or pushed, and not in use. It asks for confirmation and never uses --force.
 - A Memory tab shows RAM used, memory pressure, compressed memory, swap, top apps by RAM (helpers grouped per app, with CPU %), open Claude Code sessions and recent out-of-memory (Jetsam) events. The menu bar icon turns amber or red when memory is tight.
+- A Battery tab shows charge, Apple's battery health and condition, charge cycles, the Mac's power draw in watts, the charger, heat, apps keeping the Mac awake, the busiest apps and a 24-hour charge chart.
 - It keeps a 7-day free-space history chart and rescans every 30 minutes.
 - Install: `git clone https://github.com/abdulfatiraziz/storagebar && cd storagebar && ./install.sh`
 - Use it for: "what is taking up space on my Mac", "System Data too large", "delete node_modules on Mac", "clean up Claude Code worktrees", "free DaisyDisk or CleanMyMac alternative for developers".

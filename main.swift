@@ -151,6 +151,7 @@ struct PanelActions {
     var open: (String) -> Void
     var showMemory: () -> Void = {}
     var quitApp: (AppUsage) -> Void = { _ in }
+    var batterySettings: () -> Void = {}
     var activityMonitor: () -> Void = {}
 }
 
@@ -162,6 +163,7 @@ private struct ContentHeightKey: PreferenceKey {
 struct PanelView: View {
     @ObservedObject var store: Store
     @ObservedObject var mem: MemoryStore
+    @ObservedObject var bat: BatteryStore
     let actions: PanelActions
     /// false only for --snapshot, which renders the full length (ImageRenderer can't draw a ScrollView).
     var scrolls = true
@@ -200,13 +202,17 @@ struct PanelView: View {
             }
             Divider().padding(.horizontal, 16)
             Group {
-                if store.tab == "memory" { memoryFooter } else { footer }
+                switch store.tab {
+                case "memory": memoryFooter
+                case "battery": batteryFooter
+                default: footer
+                }
             }
             .padding(.horizontal, 16)
         }
         .padding(.vertical, 16)
         .frame(width: 400)
-        .onChange(of: store.tab) { _, tab in if tab == "memory" { actions.showMemory() } }
+        .onChange(of: store.tab) { _, tab in if tab != "disk" { actions.showMemory() } }
     }
 
     /// The part between the tab bar and the footer. Padded inside the scroll view so row highlights aren't clipped.
@@ -214,6 +220,8 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 14) {
             if store.tab == "memory" {
                 MemoryPanel(mem: mem, quit: actions.quitApp, open: actions.open)
+            } else if store.tab == "battery" {
+                BatteryPanel(bat: bat, mem: mem)
             } else {
                 diskPanel
             }
@@ -228,6 +236,9 @@ struct PanelView: View {
             tabButton("disk", "Disk", "internaldrive", dot: store.low ? .red : nil)
             tabButton("memory", "Memory", "memorychip",
                       dot: mem.alertLevel == 2 ? .red : mem.alertLevel == 1 ? .orange : nil)
+            tabButton("battery", bat.hasBattery ? "Battery" : "Power",
+                      bat.stats.charging ? "battery.100percent.bolt" : bat.hasBattery ? "battery.75percent" : "powerplug",
+                      dot: bat.alertLevel == 2 ? .red : bat.alertLevel == 1 ? .orange : nil)
         }
         .padding(2)
         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -252,6 +263,18 @@ struct PanelView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var batteryFooter: some View {
+        HStack(spacing: 6) {
+            Text("Live · updates every \(Int(memoryLiveEvery)) s").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button(action: actions.batterySettings) {
+                Label("Battery Settings", systemImage: "gearshape")
+            }
+            .controlSize(.small)
+            IconButton(symbol: "power", help: "Quit StorageBar", action: actions.quit)
+        }
     }
 
     private var memoryFooter: some View {
@@ -645,6 +668,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let popover = NSPopover()
     let store = Store()
     let mem = MemoryStore()
+    let bat = BatteryStore()
     let queue = DispatchQueue(label: "storagebar.scan", qos: .utility)
     var liveTimer: Timer?
     var pressureSource: DispatchSourceMemoryPressure?
@@ -668,11 +692,17 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             },
             showMemory: { [weak self] in self?.liveTick() },
             quitApp: { [weak self] app in self?.confirmQuit(app) },
+            batterySettings: { [weak self] in
+                self?.popover.performClose(nil)
+                if let u = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
+                    NSWorkspace.shared.open(u)
+                }
+            },
             activityMonitor: { [weak self] in
                 self?.popover.performClose(nil)
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
             })
-        let host = NSHostingController(rootView: PanelView(store: store, mem: mem, actions: actions))
+        let host = NSHostingController(rootView: PanelView(store: store, mem: mem, bat: bat, actions: actions))
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         popover.behavior = .transient
@@ -681,7 +711,10 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         updateBar()
         rescan()
-        Timer.scheduledTimer(withTimeInterval: freeSpaceEvery, repeats: true) { [weak self] _ in self?.updateBar() }
+        Timer.scheduledTimer(withTimeInterval: freeSpaceEvery, repeats: true) { [weak self] _ in
+            self?.updateBar()
+            self?.bat.backgroundTick()   // one charge point every 5 minutes for the 24-hour chart
+        }
         let bg = Timer.scheduledTimer(withTimeInterval: memoryBackgroundEvery, repeats: true) { [weak self] _ in
             self?.mem.tick()
             self?.updateBarIcon()
@@ -739,10 +772,10 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         liveTimer = nil
     }
 
-    /// Full process sample, only while the panel is open on the Memory tab.
+    /// Full process sample, only while the panel is open on the Memory or Battery tab.
     func liveTick() {
-        guard popover.isShown, store.tab == "memory" else { return }
-        mem.tick()
+        guard popover.isShown, store.tab != "disk" else { return }
+        if store.tab == "battery" { bat.refresh() } else { mem.tick() }
         mem.sampleApps { [weak self] in self?.updateBarIcon() }
     }
 
@@ -869,6 +902,25 @@ if CommandLine.arguments.contains("--memory") {
     exit(0)
 }
 
+// `StorageBar --battery` prints charge, health, charger, power draw, heat, sleep blockers and top power users.
+if CommandLine.arguments.contains("--battery") {
+    let bat = BatteryStore()
+    bat.refreshNow()
+    let mem = MemoryStore()
+    mem.sampleNow()
+    Thread.sleep(forTimeInterval: 2)
+    mem.sampleNow()
+    let b = bat.stats
+    print("\(b.percent)% · \(b.statusLine)")
+    print("Health \(b.health.map { "\($0)%" } ?? "?") (\(b.condition ?? "condition unknown")) · \(b.cycles) of \(b.designCycles) cycles · \(b.fullMah) of \(b.designMah) mAh")
+    print("Charger \(b.adapterName ?? "none") · Mac drawing \(b.systemWatts.map { String(format: "%.1f W", $0) } ?? "?") · heat \(b.heat.label) · low power mode \(b.lowPowerMode ? "on" : "off")")
+    for k in bat.blockers { print("   awake: \(k.app) · \(k.what) for \(durationText(Date().timeIntervalSince(k.since))) (\(k.reason))") }
+    for a in mem.apps.sorted(by: { $0.cpu > $1.cpu }).prefix(6) {
+        print(String(format: "   %5.1f%% CPU  %@", a.cpu, a.name))
+    }
+    exit(0)
+}
+
 // `StorageBar --menubar-snapshot out.png` draws the menu bar item in its three memory states (for checking).
 if let i = CommandLine.arguments.firstIndex(of: "--menubar-snapshot"), i + 1 < CommandLine.arguments.count {
     let free = diskSpace().free
@@ -896,7 +948,21 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     let args = CommandLine.arguments
     let store = Store()
     let mem = MemoryStore()
-    if args.contains("memory") {
+    let bat = BatteryStore()
+    if args.contains("battery") {
+        store.tab = "battery"
+        bat.refreshNow()
+        mem.sampleNow()
+        Thread.sleep(forTimeInterval: 1)
+        mem.sampleNow()
+        if bat.history.count < 3 {   // fake a day of history so the chart renders
+            bat.history = (0..<96).map { i in
+                let h = Double(i) / 4
+                let pct = h < 9 ? 100 - Int(h * 8) : h < 11 ? 28 + Int((h - 9) * 26) : 80
+                return ChargePoint(date: Date().addingTimeInterval(Double(i - 96) * 900), percent: pct, plugged: h >= 9)
+            }
+        }
+    } else if args.contains("memory") {
         store.tab = "memory"
         mem.sampleNow()
         Thread.sleep(forTimeInterval: 1)
@@ -918,7 +984,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     if let h = args.first(where: { $0.hasPrefix("screen=") }).flatMap({ Double($0.dropFirst(7)) }) {
         store.maxPanelHeight = CGFloat(h) - 24
     }
-    let view = PanelView(store: store, mem: mem, actions: actions, scrolls: inWindow,
+    let view = PanelView(store: store, mem: mem, bat: bat, actions: actions, scrolls: inWindow,
                          expanded: expandedState ? store.categories.first(where: { !$0.items.isEmpty })?.id : nil,
                          showAll: expandedState)
         .background(dark ? Color(white: 0.16) : Color(white: 0.97))
