@@ -40,6 +40,9 @@ final class Store: ObservableObject {
     @Published var scanning = false
     @Published var cleaning = false
     @Published var history: [Sample] = []
+    /// Tallest the whole popover may be: the usable height of the menu bar's screen, minus room for the arrow.
+    /// Set each time the panel opens; anything taller scrolls.
+    @Published var maxPanelHeight: CGFloat = (NSScreen.main?.visibleFrame.height ?? 900) - 24
     /// "disk" or "memory": which tab the panel shows. Remembered between launches.
     @Published var tab = UserDefaults.standard.string(forKey: "tab") ?? "disk" {
         didSet { UserDefaults.standard.set(tab, forKey: "tab") }
@@ -151,27 +154,73 @@ struct PanelActions {
     var activityMonitor: () -> Void = {}
 }
 
+private struct ContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 struct PanelView: View {
     @ObservedObject var store: Store
     @ObservedObject var mem: MemoryStore
     let actions: PanelActions
-    @State private var expanded: String?
-    @State private var showAll = false
+    /// false only for --snapshot, which renders the full length (ImageRenderer can't draw a ScrollView).
+    var scrolls = true
+    @State var expanded: String?
+    @State var showAll = false
+    @State private var contentHeight: CGFloat = .infinity   // starts at the cap until the real height is measured
+
+    /// Tab bar, footer, divider, gaps and padding: everything outside the scrolling part.
+    private let chromeHeight: CGFloat = 132
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            tabPicker.padding(.horizontal, 16)
+            if scrolls {
+                // The tab bar and footer stay put; the middle scrolls when it's taller than the screen allows
+                // (an expanded category, or a short screen).
+                let cap = max(200, store.maxPanelHeight - chromeHeight)
+                ScrollView(.vertical) {
+                    content.background(GeometryReader { g in
+                        Color.clear.preference(key: ContentHeightKey.self, value: g.size.height)
+                    })
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(contentHeight, cap))
+                .mask {   // a soft bottom edge says "there's more below" when the content doesn't fit
+                    VStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .black.opacity(contentHeight > cap ? 0 : 1)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: 20)
+                    }
+                }
+                .onPreferenceChange(ContentHeightKey.self) { contentHeight = $0 }
+            } else {
+                content
+            }
+            Divider().padding(.horizontal, 16)
+            Group {
+                if store.tab == "memory" { memoryFooter } else { footer }
+            }
+            .padding(.horizontal, 16)
+        }
+        .padding(.vertical, 16)
+        .frame(width: 400)
+        .onChange(of: store.tab) { _, tab in if tab == "memory" { actions.showMemory() } }
+    }
+
+    /// The part between the tab bar and the footer. Padded inside the scroll view so row highlights aren't clipped.
+    private var content: some View {
         VStack(alignment: .leading, spacing: 14) {
-            tabPicker
             if store.tab == "memory" {
                 MemoryPanel(mem: mem, quit: actions.quitApp, open: actions.open)
-                Divider()
-                memoryFooter
             } else {
                 diskPanel
             }
         }
-        .padding(16)
-        .frame(width: 400)
-        .onChange(of: store.tab) { _, tab in if tab == "memory" { actions.showMemory() } }
+        .padding(.horizontal, 16)
+        .padding(.top, 2)
+        .padding(.bottom, 14)   // clears the fade when scrolled to the end
     }
 
     private var tabPicker: some View {
@@ -253,8 +302,6 @@ struct PanelView: View {
                 .padding(.horizontal, -8)   // rows pad 8 pt inside their hover background; this lines icons up with the header
             }
             HistoryChart(history: store.history)
-            Divider()
-            footer
     }
 
     private var header: some View {
@@ -656,6 +703,9 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(nil)
         } else if let button = status.button {
             updateBar()
+            if let screen = button.window?.screen ?? NSScreen.main {
+                store.maxPanelHeight = screen.visibleFrame.height - 24
+            }
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
@@ -861,10 +911,39 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     }
     let dark = args.contains("dark")
     let actions = PanelActions(rescan: {}, clean: {}, settings: {}, quit: {}, open: { _ in })
-    let view = PanelView(store: store, mem: mem, actions: actions)
+    // "window" draws through a real AppKit window with scrolling on, capped to a screen of `screen=<pt>`
+    // usable height (default: this Mac's); "expanded" opens every disk category and the first one's items.
+    let inWindow = args.contains("window")
+    let expandedState = args.contains("expanded")
+    if let h = args.first(where: { $0.hasPrefix("screen=") }).flatMap({ Double($0.dropFirst(7)) }) {
+        store.maxPanelHeight = CGFloat(h) - 24
+    }
+    let view = PanelView(store: store, mem: mem, actions: actions, scrolls: inWindow,
+                         expanded: expandedState ? store.categories.first(where: { !$0.items.isEmpty })?.id : nil,
+                         showAll: expandedState)
         .background(dark ? Color(white: 0.16) : Color(white: 0.97))
         .environment(\.colorScheme, dark ? .dark : .light)
         .environment(\.controlActiveState, .key)
+    if inWindow {
+        MainActor.assumeIsolated {
+            let host = NSHostingView(rootView: view)
+            host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            window.contentView = host
+            for _ in 0..<4 {   // let the height preference settle
+                host.layoutSubtreeIfNeeded()
+                window.setContentSize(host.fittingSize)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+            }
+            print("panel height: \(Int(host.fittingSize.height)) pt (cap \(Int(store.maxPanelHeight)) pt)")
+            if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+            }
+        }
+        exit(0)
+    }
     MainActor.assumeIsolated {
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2
