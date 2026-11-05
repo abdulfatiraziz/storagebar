@@ -33,11 +33,27 @@ func fmt(_ bytes: Int64) -> String {
 
 func short(_ path: String) -> String { path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path }
 
+/// Node version managers keep npm/pnpm/yarn outside the PATH an app started by launchd gets,
+/// so look in their stable "default" folders too (fnm, nvm, Volta, asdf, mise).
+let toolDirs: [String] = {
+    var dirs = ["\(home)/.local/share/fnm/aliases/default/bin",
+                "\(home)/Library/Application Support/fnm/aliases/default/bin",
+                "\(home)/.fnm/aliases/default/bin",
+                "\(home)/.volta/bin", "\(home)/.asdf/shims", "\(home)/.local/share/mise/shims",
+                "\(home)/.bun/bin", "\(home)/.local/bin"]
+    let nvm = "\(home)/.nvm/versions/node"
+    if let versions = try? fm.contentsOfDirectory(atPath: nvm) {
+        dirs += versions.sorted { $0.compare($1, options: .numeric) == .orderedDescending }.map { "\(nvm)/\($0)/bin" }
+    }
+    return dirs
+}()
+
 let childEnv: [String: String] = {
     var e = ProcessInfo.processInfo.environment
     e["GIT_TERMINAL_PROMPT"] = "0"   // never hang on a credentials prompt
     e["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o ConnectTimeout=10"
-    e["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:\(home)/homebrew/bin"
+    e["PATH"] = (["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin", "\(home)/homebrew/bin"]
+                 + toolDirs.filter { fm.fileExists(atPath: $0) }).joined(separator: ":")
     return e
 }()
 

@@ -10,4 +10,5 @@
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>StorageBar asks macOS to restart only when you click Restart and confirm.</string>
 </dict></plist>

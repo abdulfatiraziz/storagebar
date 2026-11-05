@@ -51,6 +51,8 @@ struct MemoryPanel: View {
     @ObservedObject var mem: MemoryStore
     let quit: (AppUsage) -> Void
     let open: (String) -> Void
+    var freeUp: () -> Void = {}
+    var restart: () -> Void = {}
 
     var body: some View {
         let s = mem.stats
@@ -60,6 +62,7 @@ struct MemoryPanel: View {
             tiles(s)
             let list = alerts(s)
             if !list.isEmpty { AlertCard(alerts: list) }
+            if let reason = restartReason(s) { RestartCard(reason: reason, restart: restart) }
             appsList(total: s.total)
             MemoryHistoryChart(history: mem.history, total: s.total)
             events
@@ -125,6 +128,16 @@ struct MemoryPanel: View {
 
     private func appsList(total: Int64) -> some View {
         VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.s) {
+                Button(action: freeUp) {
+                    Label("Free up memory…", systemImage: "wand.and.sparkles")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .controlSize(.small)
+                .help("Pick big apps you haven't used for a while and quit them normally. Asks first.")
+                Text("quits idle apps you pick").font(.caption2).foregroundStyle(.tertiary)
+            }
             SectionHeader(title: "Top apps · bar = share of \(fmtMem(total))") {
                 AppColumns(memory: Text("Memory"), cpu: Text("CPU"))
                     .font(.caption2).foregroundStyle(.tertiary)

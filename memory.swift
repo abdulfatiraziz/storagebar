@@ -50,6 +50,7 @@ private func sysctlValue<T: BitwiseCopyable>(_ name: String, _ initial: T) -> T?
 
 /// Memory sizes in binary units (16 GB, not 17.18 GB), the way Activity Monitor shows them.
 func fmtMem(_ bytes: Int64) -> String {
+    if bytes <= 0 { return "0 MB" }   // ByteCountFormatter says "Zero KB"
     let f = ByteCountFormatter()
     f.countStyle = .memory
     f.allowedUnits = [.useGB, .useMB]
@@ -309,6 +310,9 @@ final class MemoryStore: ObservableObject {
     @Published var diagnostics = Diagnostics()
     @Published var history: [MemPoint] = []
     @Published var appsReady = false
+    /// Apps above 80% CPU for 10+ minutes (runaway apps), longest first.
+    @Published var runaways: [(app: AppUsage, since: Date)] = []
+    private let runawayTracker = RunawayTracker()
 
     private let sampler = ProcessSampler()
     private let diagReader = DiagnosticsReader()
@@ -338,6 +342,8 @@ final class MemoryStore: ObservableObject {
             let diag = readDiag ? self.diagReader.read() : nil
             DispatchQueue.main.async {
                 self.apps = apps
+                self.runawayTracker.update(apps)
+                self.runaways = self.runawayTracker.runaways(apps)
                 if let diag { self.diagnostics = diag; self.diagAt = Date() }
                 self.appsReady = true
                 self.sampling = false
@@ -349,6 +355,8 @@ final class MemoryStore: ObservableObject {
     /// Synchronous version for --memory and --snapshot.
     func sampleNow() {
         apps = sampler.sample()
+        runawayTracker.update(apps)
+        runaways = runawayTracker.runaways(apps)
         diagnostics = diagReader.read()
         appsReady = true
     }

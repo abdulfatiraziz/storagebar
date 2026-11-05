@@ -39,6 +39,7 @@ final class Store: ObservableObject {
     @Published var total: Int64 = 0
     @Published var scanning = false
     @Published var cleaning = false
+    @Published var clearingCaches = false
     @Published var history: [Sample] = []
     /// Tallest the whole popover may be: the usable height of the menu bar's screen, minus room for the arrow.
     /// Set each time the panel opens; anything taller scrolls.
@@ -153,6 +154,11 @@ struct PanelActions {
     var quitApp: (AppUsage) -> Void = { _ in }
     var batterySettings: () -> Void = {}
     var activityMonitor: () -> Void = {}
+    var freeUpMemory: () -> Void = {}
+    var clearCaches: () -> Void = {}
+    var restart: () -> Void = {}
+    var loginItems: () -> Void = {}
+    var reveal: (String) -> Void = { _ in }
 }
 
 private struct ContentHeightKey: PreferenceKey {
@@ -164,6 +170,7 @@ struct PanelView: View {
     @ObservedObject var store: Store
     @ObservedObject var mem: MemoryStore
     @ObservedObject var bat: BatteryStore
+    @ObservedObject var health: HealthStore
     let actions: PanelActions
     /// false only for --snapshot, which renders the full length (ImageRenderer can't draw a ScrollView).
     var scrolls = true
@@ -205,6 +212,7 @@ struct PanelView: View {
                 switch store.tab {
                 case "memory": memoryFooter
                 case "battery": batteryFooter
+                case "health": healthFooter
                 default: footer
                 }
             }
@@ -219,9 +227,14 @@ struct PanelView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 14) {
             if store.tab == "memory" {
-                MemoryPanel(mem: mem, quit: actions.quitApp, open: actions.open)
+                MemoryPanel(mem: mem, quit: actions.quitApp, open: actions.open,
+                            freeUp: actions.freeUpMemory, restart: actions.restart)
             } else if store.tab == "battery" {
-                BatteryPanel(bat: bat, mem: mem)
+                BatteryPanel(bat: bat, mem: mem, quit: actions.quitApp)
+            } else if store.tab == "health" {
+                HealthPanel(health: health, mem: mem, bat: bat,
+                            actions: HealthActions(restart: actions.restart, loginItems: actions.loginItems,
+                                                   reveal: actions.reveal))
             } else {
                 diskPanel
             }
@@ -239,6 +252,8 @@ struct PanelView: View {
             tabButton("battery", bat.hasBattery ? "Battery" : "Power",
                       bat.stats.charging ? "battery.100percent.bolt" : bat.hasBattery ? "battery.75percent" : "powerplug",
                       dot: bat.alertLevel == 2 ? .red : bat.alertLevel == 1 ? .orange : nil)
+            tabButton("health", "Health", "heart.text.square",
+                      dot: restartReason(mem.stats) != nil || !mem.runaways.isEmpty ? .orange : nil)
         }
         .padding(2)
         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -263,6 +278,14 @@ struct PanelView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var healthFooter: some View {
+        HStack(spacing: 6) {
+            Text("Checked every minute in the background").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            IconButton(symbol: "power", help: "Quit StorageBar", action: actions.quit)
+        }
     }
 
     private var batteryFooter: some View {
@@ -323,6 +346,16 @@ struct PanelView: View {
                     }
                 }
                 .padding(.horizontal, -8)   // rows pad 8 pt inside their hover background; this lines icons up with the header
+            }
+            HStack(spacing: 8) {
+                Button(action: actions.clearCaches) {
+                    Label(store.clearingCaches ? "Measuring caches…" : "Clear dev caches…", systemImage: "archivebox")
+                }
+                .controlSize(.small)
+                .disabled(store.clearingCaches)
+                .help("Runs each tool's own cleanup (Homebrew, npm, pnpm, Yarn, Bun, pip) and moves Xcode DerivedData "
+                      + "to the Trash. Shows sizes and asks first.")
+                Text("brew · npm · pnpm · pip · Xcode").font(.caption2).foregroundStyle(.tertiary)
             }
             HistoryChart(history: store.history)
     }
@@ -669,6 +702,10 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let store = Store()
     let mem = MemoryStore()
     let bat = BatteryStore()
+    let health = HealthStore()
+    let tracker = ActivityTracker()
+    let notifier = Notifier()
+    var bgTicks = 0
     let queue = DispatchQueue(label: "storagebar.scan", qos: .utility)
     var liveTimer: Timer?
     var pressureSource: DispatchSourceMemoryPressure?
@@ -701,8 +738,21 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             activityMonitor: { [weak self] in
                 self?.popover.performClose(nil)
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+            },
+            freeUpMemory: { [weak self] in self?.freeUpMemory() },
+            clearCaches: { [weak self] in self?.clearCaches() },
+            restart: { [weak self] in self?.confirmRestart() },
+            loginItems: { [weak self] in
+                self?.popover.performClose(nil)
+                if let u = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                    NSWorkspace.shared.open(u)
+                }
+            },
+            reveal: { [weak self] path in
+                self?.popover.performClose(nil)
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             })
-        let host = NSHostingController(rootView: PanelView(store: store, mem: mem, bat: bat, actions: actions))
+        let host = NSHostingController(rootView: PanelView(store: store, mem: mem, bat: bat, health: health, actions: actions))
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         popover.behavior = .transient
@@ -712,12 +762,17 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updateBar()
         rescan()
         Timer.scheduledTimer(withTimeInterval: freeSpaceEvery, repeats: true) { [weak self] _ in
-            self?.updateBar()
-            self?.bat.backgroundTick()   // one charge point every 5 minutes for the 24-hour chart
+            self?.minuteTick()
         }
         let bg = Timer.scheduledTimer(withTimeInterval: memoryBackgroundEvery, repeats: true) { [weak self] _ in
-            self?.mem.tick()
-            self?.updateBarIcon()
+            guard let self else { return }
+            self.mem.tick()
+            self.updateBarIcon()
+            // Every 30 s, a process sample for runaway apps (the open panel already samples every 3 s).
+            self.bgTicks += 1
+            if self.bgTicks % 2 == 0 && !(self.popover.isShown && self.store.tab != "disk") {
+                self.mem.sampleApps { [weak self] in self?.checkAlerts() }
+            }
         }
         bg.tolerance = 5
         // The kernel tells us the moment pressure changes, so the bar reacts before the next tick.
@@ -730,6 +785,8 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         pressureSource = src
         Timer.scheduledTimer(withTimeInterval: fullScanEvery, repeats: true) { [weak self] _ in self?.rescan() }
     }
+
+    func applicationWillTerminate(_ n: Notification) { health.log.save() }
 
     @objc func togglePanel() {
         if popover.isShown {
@@ -775,8 +832,158 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Full process sample, only while the panel is open on the Memory or Battery tab.
     func liveTick() {
         guard popover.isShown, store.tab != "disk" else { return }
+        if store.tab == "health" { health.refresh(); return }
         if store.tab == "battery" { bat.refresh() } else { mem.tick() }
         mem.sampleApps { [weak self] in self?.updateBarIcon() }
+    }
+
+    /// Once a minute: disk free space, battery history, sleep blockers, the weekly log and notifications.
+    func minuteTick() {
+        updateBar()
+        bat.backgroundTick()
+        health.log.record(mem: mem.stats, claudeSessions: mem.claudeSessions, free: store.free, bat: bat.stats,
+                          blockers: bat.blockers, runaways: mem.runaways.map { $0.app.name })
+        checkAlerts()
+    }
+
+    /// 6. One notification when a problem starts (see Notifier).
+    func checkAlerts() {
+        let s = mem.stats
+        let top = mem.apps.prefix(2).map { "\($0.name) \(fmtMem($0.bytes))" }.joined(separator: ", ")
+        notifier.update("memory", when: s.pressure == .critical, title: "Memory is critical",
+                        body: "Apps may freeze. Biggest: \(top). Open StorageBar → Memory → Free up memory.")
+        notifier.update("disk", when: store.low, title: "Disk almost full",
+                        body: "\(fmt(store.free)) free. Open StorageBar to clean worktrees or dev caches.")
+        let b = bat.stats
+        notifier.update("heat", when: b.heat.rawValue >= Heat.serious.rawValue, title: "Your Mac is hot",
+                        body: "macOS is slowing it down to cool off. Close heavy apps for a while.")
+        var keys = Set<String>()
+        for k in bat.blockers where b.present && !b.pluggedIn && Date().timeIntervalSince(k.since) > 3600 {
+            let key = "awake-" + k.app
+            keys.insert(key)
+            notifier.update(key, when: true, title: "\(k.app) is keeping your Mac awake",
+                            body: "For \(durationText(Date().timeIntervalSince(k.since))) while on battery. Finish or quit it to let the Mac sleep.")
+        }
+        for r in mem.runaways {
+            let key = "runaway-" + r.app.name
+            keys.insert(key)
+            notifier.update(key, when: true, title: "\(r.app.name) is using a lot of CPU",
+                            body: "\(Int(r.app.cpu))% for \(durationText(Date().timeIntervalSince(r.since))). It drains the battery and heats the Mac.")
+        }
+        notifier.clear(prefixes: ["awake-", "runaway-"], except: keys)
+    }
+
+    // MARK: One-click care (each asks first)
+
+    /// Lets the user tick boxes in a normal alert. Returns the ticked indexes, or nil on Cancel.
+    func checklist(_ title: String, _ info: String, _ items: [(String, Bool)], confirm: String) -> [Int]? {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = info
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        let boxes = items.map { item -> NSButton in
+            let b = NSButton(checkboxWithTitle: item.0, target: nil, action: nil)
+            b.state = item.1 ? .on : .off
+            stack.addArrangedSubview(b)
+            return b
+        }
+        stack.setFrameSize(NSSize(width: max(360, stack.fittingSize.width), height: stack.fittingSize.height))
+        a.accessoryView = stack
+        a.addButton(withTitle: confirm)
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        return boxes.indices.filter { boxes[$0].state == .on }
+    }
+
+    /// 1. Quit big apps you haven't used for a while. Normal quit only.
+    func freeUpMemory() {
+        let list = idleCandidates(apps: mem.apps, tracker: tracker)
+        guard !list.isEmpty else {
+            popover.performClose(nil)
+            let a = NSAlert()
+            a.messageText = "No big apps to quit"
+            a.informativeText = "No open app is using more than \(fmtMem(idleQuitMinBytes)). Try archiving finished Claude Code sessions."
+            a.runModal()
+            return
+        }
+        let items = list.map { c -> (String, Bool) in
+            var t = "\(c.app.name) · \(fmtMem(c.app.bytes)) · "
+            if c.idle < 60 { t += "in use now" }
+            else if tracker.seenSinceLaunch(c.app.bundlePath ?? "") { t += "not used for \(durationText(c.idle))" }
+            else { t += "not used since StorageBar started (\(durationText(c.idle)))" }
+            if c.app.claudeSessions > 0 { t += " · stops \(c.app.claudeSessions) Claude Code sessions" }
+            return (t, c.suggested)
+        }
+        guard let picked = checklist("Quit apps to free memory?",
+                                     "Ticked apps haven't been used for 30+ minutes. Each gets a normal quit, so it can still ask you to save.",
+                                     items, confirm: "Quit selected"), !picked.isEmpty else { return }
+        for i in picked { list[i].running.terminate() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.mem.tick() }
+    }
+
+    /// 2. Clear dev caches with each tool's own command.
+    func clearCaches() {
+        guard !store.clearingCaches else { return }
+        store.clearingCaches = true
+        queue.async {
+            let jobs = cacheJobs()
+            DispatchQueue.main.async {
+                guard !jobs.isEmpty else {
+                    self.store.clearingCaches = false
+                    self.popover.performClose(nil)
+                    let a = NSAlert()
+                    a.messageText = "No dev caches to clear"
+                    a.runModal()
+                    return
+                }
+                let items = jobs.map { j in ("\(j.name) · \(j.upTo ? "up to " : "")\(fmt(j.bytes))  (\(j.detail))", j.bytes > 50_000_000) }
+                guard let picked = self.checklist("Clear dev caches?",
+                                                  "Each tool clears its own cache and downloads things again when it needs them. "
+                                                  + "Your projects and installed packages are not touched.",
+                                                  items, confirm: "Clear selected"), !picked.isEmpty else {
+                    self.store.clearingCaches = false
+                    return
+                }
+                let before = diskSpace().free
+                self.queue.async {
+                    let failed = picked.filter { !jobs[$0].run() }.map { jobs[$0].name }
+                    let freed = diskSpace().free - before
+                    DispatchQueue.main.async {
+                        self.store.clearingCaches = false
+                        let done = NSAlert()
+                        done.messageText = "Freed about \(fmt(max(0, freed)))"
+                        if !failed.isEmpty { done.informativeText = "These didn't finish: " + failed.joined(separator: ", ") }
+                        done.runModal()
+                        self.rescan()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 3. Restart the normal way, after asking.
+    func confirmRestart() {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Restart your Mac?"
+        a.informativeText = (restartReason(mem.stats).map { $0 + "\n\n" } ?? "")
+            + "Apps get a normal quit, so they can ask you to save. Any app can still stop the restart."
+        a.addButton(withTitle: "Restart")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        if !requestRestart() {
+            let e = NSAlert()
+            e.messageText = "Couldn't ask macOS to restart"
+            e.informativeText = "Use Apple menu → Restart… instead. (StorageBar may need permission under "
+                + "System Settings → Privacy & Security → Automation.)"
+            e.runModal()
+        }
     }
 
     /// Normal quit (like Cmd-Q), never force: the app can still ask to save. Always asks first.
@@ -787,7 +994,8 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "Quit \(app.name)?"
-        var info = "It's using about \(fmtMem(app.bytes)). \(app.name) gets a normal quit, so it can still ask you to save your work."
+        var info = (app.bytes > 0 ? "It's using about \(fmtMem(app.bytes)). " : "")
+            + "\(app.name) gets a normal quit, so it can still ask you to save your work."
         if app.claudeSessions > 0 {
             info += "\n\nThis also stops \(app.claudeSessions) running Claude Code session\(app.claudeSessions == 1 ? "" : "s"). "
                 + "Archiving finished sessions in the Claude app is usually enough."
@@ -902,6 +1110,19 @@ if CommandLine.arguments.contains("--memory") {
     exit(0)
 }
 
+// `StorageBar --cleanup-plan` measures the dev caches "Clear dev caches" would offer. It clears nothing.
+if CommandLine.arguments.contains("--cleanup-plan") {
+    for j in cacheJobs() { print("\(j.upTo ? "up to " : "")\(fmt(j.bytes))  \(j.name)  (\(j.detail))") }
+    exit(0)
+}
+
+// `StorageBar --startup` lists launch agents and daemons outside macOS (what the Health tab shows).
+if CommandLine.arguments.contains("--startup") {
+    for i in readStartupItems() { print("\(i.scope): \(i.owner) · \(i.label)\(i.alwaysOn ? " · always running" : "")") }
+    print("Restart advice: \(restartReason(readMemStats()) ?? "none")")
+    exit(0)
+}
+
 // `StorageBar --battery` prints charge, health, charger, power draw, heat, sleep blockers and top power users.
 if CommandLine.arguments.contains("--battery") {
     let bat = BatteryStore()
@@ -949,7 +1170,20 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     let store = Store()
     let mem = MemoryStore()
     let bat = BatteryStore()
-    if args.contains("battery") {
+    let health = HealthStore()
+    if args.contains("health") {
+        store.tab = "health"
+        bat.refreshNow()
+        mem.sampleNow()
+        health.refresh()
+        if health.log.days.count < 2 {   // fake a week so the summary renders
+            health.summary = WeekSummary(days: 7, since: Date().addingTimeInterval(-6 * 86_400), pressureMinutes: 14 * 60,
+                                         criticalMinutes: 20, hotMinutes: 0, peakSwap: 3_300_000_000,
+                                         lowestFree: 33_800_000_000, peakClaudeSessions: 16,
+                                         awake: [("Claude", 40 * 60), ("ChatGPT", 12 * 60)], runaway: [("spotlightknowledged", 25)],
+                                         healthThen: 99, healthNow: 99, cyclesAdded: 9)
+        }
+    } else if args.contains("battery") {
         store.tab = "battery"
         bat.refreshNow()
         mem.sampleNow()
@@ -984,7 +1218,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLi
     if let h = args.first(where: { $0.hasPrefix("screen=") }).flatMap({ Double($0.dropFirst(7)) }) {
         store.maxPanelHeight = CGFloat(h) - 24
     }
-    let view = PanelView(store: store, mem: mem, bat: bat, actions: actions, scrolls: inWindow,
+    let view = PanelView(store: store, mem: mem, bat: bat, health: health, actions: actions, scrolls: inWindow,
                          expanded: expandedState ? store.categories.first(where: { !$0.items.isEmpty })?.id : nil,
                          showAll: expandedState)
         .background(dark ? Color(white: 0.16) : Color(white: 0.97))

@@ -11,6 +11,7 @@ extension Heat {
 struct BatteryPanel: View {
     @ObservedObject var bat: BatteryStore
     @ObservedObject var mem: MemoryStore
+    var quit: (AppUsage) -> Void = { _ in }
 
     var body: some View {
         let b = bat.stats
@@ -75,6 +76,10 @@ struct BatteryPanel: View {
                              symbol: "thermometer.medium", color: .orange))
         case .nominal: break
         }
+        for r in mem.runaways.prefix(2) {
+            out.append(Alert(text: "\(r.app.name) has used \(Int(r.app.cpu))% CPU for \(durationText(Date().timeIntervalSince(r.since))).",
+                             symbol: "flame.fill", color: .orange))
+        }
         if b.present && !b.conditionOK, let c = b.condition {
             out.append(Alert(text: "Battery condition: \(c). Check System Settings → Battery.",
                              symbol: "exclamationmark.triangle.fill", color: .red))
@@ -104,7 +109,12 @@ struct BatteryPanel: View {
                 Text("Nothing. Your Mac can sleep normally.").font(.caption).foregroundStyle(.tertiary)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(bat.blockers.prefix(3)) { k in BlockerRow(blocker: k) }
+                    ForEach(bat.blockers.prefix(3)) { k in
+                        BlockerRow(blocker: k, quit: {
+                            let usage = mem.apps.first { $0.bundlePath == k.bundlePath }
+                            quit(usage ?? AppUsage(name: k.app, bundlePath: k.bundlePath))
+                        })
+                    }
                 }
                 .padding(.horizontal, -rowBleed)
             }
@@ -163,6 +173,8 @@ struct ChargeRing: View {
 
 struct BlockerRow: View {
     let blocker: SleepBlocker
+    var quit: () -> Void = {}
+    @State private var hover = false
 
     var body: some View {
         HStack(alignment: .center, spacing: Space.s) {
@@ -176,10 +188,20 @@ struct BlockerRow: View {
                 Text(blocker.what).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: Space.s)
+            if hover && blocker.bundlePath != nil {
+                Button(action: quit) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Quit \(blocker.app)… (asks first)")
+            }
             Text("for " + durationText(Date().timeIntervalSince(blocker.since)))
                 .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
         }
         .padding(.horizontal, rowBleed).padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .background(hover ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onHover { hover = $0 }
         .help(blocker.reason.isEmpty ? blocker.what : "\(blocker.what) (\(blocker.reason)). Finish or quit it to let the Mac sleep.")
     }
 }
